@@ -6,6 +6,7 @@ import { normalizeEmojiSkinTone } from "lib/emojiSkinTones";
 import { evaluateCalculatorQuery } from "lib/calculator";
 import { createItemSearch } from "lib/itemSearch";
 import { solNative } from "lib/SolNative";
+import type { SearchEngine } from "lib/searchEngines";
 import {
 	defaultShortcuts,
 	normalizeShortcut,
@@ -53,6 +54,11 @@ let onFileSearchListener: EmitterSubscription | undefined;
 let onHotkeyListener: EmitterSubscription | undefined;
 let onAppsChangedListener: EmitterSubscription | undefined;
 let appareanceListener: NativeEventSubscription | undefined;
+let restartTimer: ReturnType<typeof setTimeout> | undefined;
+// How long the appearance must stay put before Sol restarts to pick it up.
+const RESTART_AFTER_MS = 1000;
+// The scheme this JS runtime started (and rendered) with.
+const startedDark = Appearance.getColorScheme() === "dark";
 let configDisposer: IReactionDisposer | undefined;
 
 export enum Widget {
@@ -98,7 +104,6 @@ const defaultSearchFolders = [
 ];
 
 export type UIStore = ReturnType<typeof createUIStore>;
-type SearchEngine = "google" | "bing" | "duckduckgo" | "perplexity" | "custom";
 
 const itemsThatShouldShowWindow = [
 	"emoji_picker",
@@ -412,6 +417,7 @@ export const createUIStore = (root: IRootStore) => {
 		secondTranslationLanguage: "de" as string,
 		thirdTranslationLanguage: null as null | string,
 		calendarEnabled: true,
+		calendarTemporarilyVisible: false,
 		showAllDayEvents: true,
 		launchAtLogin: true,
 		hasFullDiskAccess: false,
@@ -685,6 +691,8 @@ export const createUIStore = (root: IRootStore) => {
 				return;
 			}
 
+			store.calendarTemporarilyVisible = false;
+
 			if (store.focusedWidget === Widget.SEARCH) {
 				const timezoneResult = parseTimezoneConversion(store.query);
 				if (timezoneResult != null) {
@@ -841,6 +849,7 @@ export const createUIStore = (root: IRootStore) => {
 			store.isVisible = false;
 			store.focusedWidget = Widget.SEARCH;
 			store.editingCustomItem = null;
+			store.calendarTemporarilyVisible = false;
 			if (store.temporaryResult == null) {
 				store.setQuery("");
 			}
@@ -855,6 +864,7 @@ export const createUIStore = (root: IRootStore) => {
 			onHotkeyListener?.remove();
 			onAppsChangedListener?.remove();
 			appareanceListener?.remove();
+			if (restartTimer !== undefined) clearTimeout(restartTimer);
 			configDisposer?.();
 		},
 		getCalendarAccess: () => {
@@ -886,6 +896,13 @@ export const createUIStore = (root: IRootStore) => {
 		showProcessManager: () => {
 			store.query = "";
 			store.focusWidget(Widget.PROCESSES);
+		},
+		showCalendar: () => {
+			store.query = "";
+			store.calendarTemporarilyVisible = true;
+		},
+		hideCalendar: () => {
+			store.calendarTemporarilyVisible = false;
 		},
 		setCalendarEnabled: (v: boolean) => {
 			store.calendarEnabled = v;
@@ -1023,14 +1040,23 @@ export const createUIStore = (root: IRootStore) => {
 		}: {
 			colorScheme: "light" | "dark" | null | undefined;
 		}) {
-			if (colorScheme === "dark") {
-				store.isDarkMode = true;
-				// nativeWindColorScheme.set("dark")
-			} else {
-				store.isDarkMode = false;
-				// nativeWindColorScheme.set("light")
+			const isDarkMode = colorScheme === "dark";
+			if (isDarkMode === store.isDarkMode) {
+				return;
 			}
-			RNRestart.restart();
+			store.isDarkMode = isDarkMode;
+			// React Native macOS doesn't fully recolour on an appearance change, so
+			// Sol restarts its JS runtime to pick it up (#283). A restart is heavy,
+			// and starting one while the previous restart is still settling can
+			// crash inside React Native, so restart once the appearance has stayed
+			// put for a moment, and only if it ends up different from what this
+			// runtime started with.
+			if (restartTimer !== undefined) clearTimeout(restartTimer);
+			restartTimer = setTimeout(() => {
+				if ((Appearance.getColorScheme() === "dark") !== startedDark) {
+					RNRestart.restart();
+				}
+			}, RESTART_AFTER_MS);
 		},
 
 		addToHistory: (query: string) => {
