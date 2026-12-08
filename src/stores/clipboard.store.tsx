@@ -1,14 +1,15 @@
 import { captureException } from "@sentry/react-native";
 import { solNative } from "lib/SolNative";
 import MiniSearch from "minisearch";
-import { autorun, makeAutoObservable, runInAction } from "mobx";
+import { makeAutoObservable, reaction, runInAction } from "mobx";
 import { Clipboard, type EmitterSubscription } from "react-native";
 import type { IRootStore } from "store";
 import { readPersistedStore, writePersistedStore } from "./persisted-config";
 import { Widget } from "./ui.store";
 
 const MAX_ITEMS = 1000;
-const MANAGED_PASTEBOARD_IMAGES_PATH = `/Users/${solNative.userName()}/.config/sol/images_pasteboard`;
+const HISTORY_KEY = "@sol.clipboard_history_v2";
+const MANAGED_PASTEBOARD_PATH = `/Users/${solNative.userName()}/.config/sol/images_pasteboard`;
 
 export type ClipboardStore = ReturnType<typeof createClipboardStore>;
 
@@ -18,73 +19,67 @@ export type PasteItem = {
 	url?: string | null;
 	bundle?: string | null;
 	source?: "sol";
+	starred?: boolean;
 	datetime: number; // Unix timestamp when copied
-};
-
-type RankedPasteItem = PasteItem & {
-	score?: number;
 };
 
 // Coarse relevance tier so the recency boost can only reorder items of
 // comparable match quality, not let a fuzzy hit outrank a direct match.
-const getMatchTier = (item: Pick<PasteItem, "text">, query: string) => {
-	const q = query.trim().toLowerCase();
-	if (!q) {
-		return 0;
-	}
-
+const getMatchTier = (item: PasteItem, query: string) => {
 	const text = item.text.toLowerCase();
-	if (text.startsWith(q)) {
-		return 0;
-	}
-
-	if (text.split(/\s+/).some((word) => word.startsWith(q))) {
-		return 1;
-	}
-
-	return text.includes(q) ? 2 : 3;
+	if (text.startsWith(query)) return 0;
+	if (!text.includes(query)) return 3;
+	return text.split(/\s+/).some((word) => word.startsWith(query)) ? 1 : 2;
 };
 
-function isManagedPasteboardImagePath(path: string | null | undefined) {
-	return !!path && path.startsWith(`${MANAGED_PASTEBOARD_IMAGES_PATH}/`);
+function parseHistory(entry: string | null): PasteItem[] {
+	if (entry === null) return [];
+	const items: unknown = JSON.parse(entry);
+	if (!Array.isArray(items)) throw new Error("Invalid clipboard history");
+	return items.flatMap((item) => {
+		if (!Number.isSafeInteger(item?.id) || typeof item.text !== "string")
+			return [];
+		return [
+			{
+				id: item.id,
+				text: item.text,
+				url: typeof item.url === "string" ? item.url : undefined,
+				bundle: typeof item.bundle === "string" ? item.bundle : undefined,
+				source: item.source === "sol" ? "sol" : undefined,
+				starred: item.starred === true || undefined,
+				datetime: Number.isFinite(item.datetime) ? item.datetime : item.id,
+			},
+		];
+	});
 }
 
-function removeManagedImageFile(item: PasteItem | undefined) {
-	if (!item?.url || !isManagedPasteboardImagePath(item.url)) {
-		return;
-	}
+function isManagedPasteboardPath(path: string) {
+	const prefix = `${MANAGED_PASTEBOARD_PATH}/`;
+	if (!path.startsWith(prefix)) return false;
+	const name = path.slice(prefix.length);
+	return !!name && name !== "." && name !== ".." && !name.includes("/");
+}
+
+function removeManagedFile(path: string | null | undefined) {
+	if (!path || !isManagedPasteboardPath(path)) return;
 
 	try {
-		if (solNative.exists(item.url)) {
-			solNative.del(item.url);
-		}
+		if (solNative.exists(path)) solNative.del(path);
 	} catch (e) {
 		captureException(e);
 	}
 }
 
-function cleanupOrphanedManagedImageFiles(items: PasteItem[]) {
+function listManagedFiles() {
 	try {
-		if (!solNative.exists(MANAGED_PASTEBOARD_IMAGES_PATH)) {
-			return;
-		}
-
-		const referencedPaths = new Set(
-			items
-				.map((item) => item.url)
-				.filter((path): path is string => isManagedPasteboardImagePath(path)),
-		);
-
-		const files = solNative.ls(MANAGED_PASTEBOARD_IMAGES_PATH);
-		for (const fileName of files) {
-			const fullPath = `${MANAGED_PASTEBOARD_IMAGES_PATH}/${fileName}`;
-			if (!referencedPaths.has(fullPath) && solNative.exists(fullPath)) {
-				solNative.del(fullPath);
-			}
-		}
+		if (solNative.exists(MANAGED_PASTEBOARD_PATH))
+			return solNative
+				.ls(MANAGED_PASTEBOARD_PATH)
+				.map((name) => `${MANAGED_PASTEBOARD_PATH}/${name}`);
 	} catch (e) {
 		captureException(e);
 	}
+	return [];
 }
 
 export const createClipboardStore = (root: IRootStore) => {
@@ -92,9 +87,13 @@ export const createClipboardStore = (root: IRootStore) => {
 	let onFileCopiedListener: EmitterSubscription | undefined;
 	let stopPersisting: (() => void) | undefined;
 	let disposed = false;
+	let saveHistoryChanged = false;
+	let historyReadInProgress = false;
+	let historyWriteFailed = false;
+	let lastRequestedHistory: string | undefined;
 	const minisearch = new MiniSearch({
 		fields: ["text"],
-		storeFields: ["id", "text", "url", "bundle", "datetime", "source"],
+		storeFields: ["datetime"],
 	});
 	let lastId = 0;
 	const nextId = () => {
@@ -104,18 +103,46 @@ export const createClipboardStore = (root: IRootStore) => {
 	};
 	const store = makeAutoObservable({
 		deleteItem: (index: number) => {
-			if (index >= 0 && index < store.items.length) {
-				store.drafts.delete(store.items[index].id);
-				removeManagedImageFile(store.items[index]);
-				minisearch.remove(store.items[index]);
-				store.items.splice(index, 1);
-			}
+			const item = store.items[index];
+			if (!item || item.starred) return;
+			store.drafts.delete(item.id);
+			minisearch.discard(item.id);
+			store.items.splice(index, 1);
+			removeManagedFile(item.url);
 		},
 		deleteAllItems: () => {
 			store.endSession();
-			store.items.forEach(removeManagedImageFile);
-			store.items = [];
+			for (const item of store.items) {
+				if (!item.starred) removeManagedFile(item.url);
+			}
+			store.items = store.items.filter((item: PasteItem) => item.starred);
 			minisearch.removeAll();
+			minisearch.addAll(store.items);
+		},
+		toggleStar: (id: number) => {
+			const item = store.itemsById.get(id);
+			if (!item) return;
+			if (!item.starred && item.url && !isManagedPasteboardPath(item.url)) {
+				const name = item.url.slice(item.url.lastIndexOf("/") + 1);
+				const destination = `${MANAGED_PASTEBOARD_PATH}/${item.id}-${name}`;
+				try {
+					if (!solNative.exists(MANAGED_PASTEBOARD_PATH))
+						solNative.mkdir(MANAGED_PASTEBOARD_PATH);
+					solNative.cp(item.url, destination);
+					item.url = destination;
+				} catch {
+					solNative.showToast("Could not save this clipboard file", "error");
+					return;
+				}
+			}
+			item.starred = !item.starred;
+			if (!item.starred) store.enforceHistoryLimit();
+		},
+		starredOnly: false,
+		toggleStarredOnly: () => {
+			store.starredOnly = !store.starredOnly;
+			store.selectItem(null);
+			store.focusSearch();
 		},
 		// Session-only state. Original items are never edited or used as drafts.
 		selectedId: null as number | null,
@@ -125,7 +152,12 @@ export const createClipboardStore = (root: IRootStore) => {
 		previewFocused: false,
 		focusTarget: "search" as "search" | "preview",
 		focusRequest: 0,
+		navigationRequest: 0,
+		get itemsById(): Map<number, PasteItem> {
+			return new Map(store.items.map((item: PasteItem) => [item.id, item]));
+		},
 		get selectedIndex(): number {
+			if (store.selectedId === null) return 0;
 			const index = store.clipboardItems.findIndex(
 				(item: PasteItem) => item.id === store.selectedId,
 			);
@@ -164,6 +196,7 @@ export const createClipboardStore = (root: IRootStore) => {
 				Math.min(items.length - 1, store.selectedIndex + delta),
 			);
 			store.selectItem(items[index]?.id ?? null);
+			if (items.length) store.navigationRequest++;
 		},
 		clearSelection: () => {
 			store.selection = { start: 0, end: 0 };
@@ -253,6 +286,7 @@ export const createClipboardStore = (root: IRootStore) => {
 			solNative.pasteToFrontmostApp(text);
 		},
 		deleteCurrent: () => {
+			if (store.currentItem?.starred) return;
 			const index = store.items.findIndex(
 				(item: PasteItem) => item.id === store.currentItem?.id,
 			);
@@ -264,9 +298,86 @@ export const createClipboardStore = (root: IRootStore) => {
 			store.drafts.clear();
 			store.selectItem(null);
 			store.focusTarget = "search";
+			store.starredOnly = false;
 		},
 		items: [] as PasteItem[],
 		saveHistory: false,
+		historyStatus: "loading" as "loading" | "ready" | "failed",
+		get historyForStorage(): string {
+			return JSON.stringify(
+				store.items.filter(
+					(item: PasteItem) => store.saveHistory || item.starred,
+				),
+			);
+		},
+		loadHistory: async (): Promise<void> => {
+			if (disposed || historyReadInProgress) return;
+			if (store.historyStatus === "ready") {
+				if (historyWriteFailed) void persistHistory(store.historyForStorage);
+				return;
+			}
+			historyReadInProgress = true;
+			store.historyStatus = "loading";
+			const previousFiles = listManagedFiles();
+			try {
+				const settings = await readPersistedStore<{ saveHistory?: boolean }>(
+					"clipboard",
+				);
+				if (disposed) return;
+				if (!saveHistoryChanged)
+					runInAction(() => {
+						store.saveHistory = settings?.saveHistory === true;
+					});
+				const entry = await solNative.securelyRetrieve(HISTORY_KEY);
+				if (disposed) return;
+				const savedItems = parseHistory(entry);
+				runInAction(() => {
+					const items = new Map(store.itemsById);
+					const textItems = new Map(
+						store.items
+							.filter((item: PasteItem) => !item.url)
+							.map((item: PasteItem) => [item.text, item] as const),
+					);
+					for (const item of savedItems) {
+						if (!store.saveHistory && !item.starred) continue;
+						const duplicate = item.url ? undefined : textItems.get(item.text);
+						if (duplicate) {
+							if (item.starred) duplicate.starred = true;
+							continue;
+						}
+						while (items.has(item.id)) item.id = nextId();
+						items.set(item.id, item);
+						if (!item.url) textItems.set(item.text, item);
+					}
+					store.items = [...items.values()];
+					minisearch.removeAll();
+					minisearch.addAll(store.items);
+					store.enforceHistoryLimit();
+					store.historyStatus = "ready";
+				});
+				const referencedPaths = new Set(
+					store.items.map((item: PasteItem) => item.url),
+				);
+				for (const path of previousFiles) {
+					if (!referencedPaths.has(path)) removeManagedFile(path);
+				}
+				lastRequestedHistory = entry ?? "[]";
+				stopPersisting = reaction(
+					() => store.historyForStorage,
+					(history) => {
+						void persistHistory(history);
+					},
+					{ fireImmediately: true },
+				);
+			} catch {
+				if (!disposed)
+					runInAction(() => {
+						store.historyStatus = "failed";
+					});
+			} finally {
+				historyReadInProgress = false;
+			}
+		},
 		onFileCopied: (obj: {
 			text: string;
 			url: string;
@@ -278,28 +389,9 @@ export const createClipboardStore = (root: IRootStore) => {
 				...obj,
 			};
 
-			// If save history move file to more permanent storage
-			if (store.saveHistory) {
-				// TODO!
-			}
-
-			// const index = store.items.findIndex(t => t.text === newItem.text)
-			// // Item already exists, move to top
-			// if (index !== -1) {
-			//   // Re-add to minisearch to update the order
-			//   minisearch.remove(store.items[index])
-			//   minisearch.add(newItem)
-
-			//   store.popToTop(index)
-			//   return
-			// }
-
-			// Item does not already exist, put to queue and add to minisearch
 			store.items.unshift(newItem);
 			minisearch.add(newItem);
-
-			// Remove last item from minisearch
-			store.removeLastItemIfNeeded();
+			store.enforceHistoryLimit();
 		},
 		onTextCopied: (obj: {
 			text: string;
@@ -310,84 +402,59 @@ export const createClipboardStore = (root: IRootStore) => {
 				return;
 			}
 
-			const newItem: PasteItem = {
-				id: nextId(),
-				datetime: Date.now(),
-				...obj,
-			};
-
 			const index = store.items.findIndex(
-				(t: PasteItem) => t.text === newItem.text,
+				(item: PasteItem) => !item.url && item.text === obj.text,
 			);
-			// Item already exists, move to top
 			if (index !== -1) {
-				// Re-add to minisearch to update the order
-				minisearch.remove(store.items[index]);
-				minisearch.add(store.items[index]);
-
-				store.popToTop(index);
+				if (index > 0) store.popToTop(index);
 				return;
 			}
 
-			// Item does not already exist, put to queue and add to minisearch
+			const newItem: PasteItem = { id: nextId(), datetime: Date.now(), ...obj };
 			store.items.unshift(newItem);
 			minisearch.add(newItem);
-
-			// Remove last item from minisearch
-			store.removeLastItemIfNeeded();
+			store.enforceHistoryLimit();
 		},
 		get clipboardItems(): PasteItem[] {
-			const items = store.items;
+			const starredOnly = store.starredOnly;
+			const query = root.ui.query.trim().toLowerCase();
 
-			if (!root.ui.query || root.ui.focusedWidget !== Widget.CLIPBOARD) {
-				// LegendList needs a new data reference when history changes.
-				return items.slice();
+			if (!query || root.ui.focusedWidget !== Widget.CLIPBOARD) {
+				return starredOnly
+					? store.items.filter((item: PasteItem) => item.starred)
+					: store.items.slice();
 			}
 
-			// Boost recent items in search results
 			const now = Date.now();
-			const query = root.ui.query;
+			const itemsById = store.itemsById;
 			const results = minisearch.search(query, {
 				boostDocument: (_, __, storedFields) => {
-					const dt =
-						typeof storedFields?.datetime === "number"
-							? storedFields.datetime
-							: Number(storedFields?.datetime);
-					if (!dt || Number.isNaN(dt)) return 1;
-					// Boost items copied in the last 24h, scale down for older
-					const hoursAgo = (now - dt) / (1000 * 60 * 60);
-					if (hoursAgo < 1) return 1.2; // very recent
-					if (hoursAgo < 24) return 1.1; // recent
+					const hoursAgo = (now - Number(storedFields?.datetime)) / 3600000;
+					if (hoursAgo < 1) return 1.2;
+					if (hoursAgo < 24) return 1.1;
 					return 1;
 				},
 				prefix: true,
 				fuzzy: true,
-			}) as unknown as RankedPasteItem[];
-
-			results.sort((left, right) => {
-				const tierDiff = getMatchTier(left, query) - getMatchTier(right, query);
-				if (tierDiff !== 0) {
-					return tierDiff;
-				}
-
-				return (right.score ?? 0) - (left.score ?? 0);
 			});
-
-			return results;
+			const matches = results.flatMap(({ id, score }) => {
+				const item = itemsById.get(id);
+				if (!item || (starredOnly && !item.starred)) return [];
+				return [{ item, score, tier: getMatchTier(item, query) }];
+			});
+			matches.sort(
+				(left, right) => left.tier - right.tier || right.score - left.score,
+			);
+			return matches.map(({ item }) => item);
 		},
-		removeLastItemIfNeeded: () => {
-			if (store.items.length > MAX_ITEMS) {
-				const removedItem = store.items[store.items.length - 1];
-				store.drafts.delete(removedItem.id);
-				removeManagedImageFile(removedItem);
-
-				try {
-					minisearch.remove(store.items[store.items.length - 1]);
-				} catch (e) {
-					captureException(e);
+		enforceHistoryLimit: () => {
+			if (store.items.length <= MAX_ITEMS) return;
+			let unstarred = 0;
+			for (let index = 0; index < store.items.length; index++) {
+				if (!store.items[index].starred && ++unstarred > MAX_ITEMS) {
+					store.deleteItem(index);
+					index--;
 				}
-
-				store.items = store.items.slice(0, MAX_ITEMS);
 			}
 		},
 		popToTop: (index: number) => {
@@ -397,10 +464,10 @@ export const createClipboardStore = (root: IRootStore) => {
 			store.items = newItems;
 		},
 		setSaveHistory: (v: boolean) => {
+			saveHistoryChanged = true;
 			store.saveHistory = v;
-			if (!v) {
-				solNative.securelyStore("@sol.clipboard_history_v2", "[]");
-			}
+			if (!writePersistedStore("clipboard", { saveHistory: v }))
+				console.warn("Could not persist clipboard settings");
 		},
 		cleanUp: () => {
 			disposed = true;
@@ -422,76 +489,21 @@ export const createClipboardStore = (root: IRootStore) => {
 		store.onFileCopied,
 	);
 
-	const hydrate = async () => {
-		const persistedState = await readPersistedStore<{
-			saveHistory?: boolean;
-		}>("clipboard");
-
-		if (persistedState) {
-			store.saveHistory = persistedState.saveHistory ?? false;
-		}
-
-		if (store.saveHistory) {
-			const entry = await solNative.securelyRetrieve(
-				"@sol.clipboard_history_v2",
-			);
-
-			if (entry) {
-				let items = JSON.parse(entry);
-				// Ensure all items have datetime
-				items = items.map((item: any) => ({
-					...item,
-					datetime:
-						typeof item.datetime === "number" && !Number.isNaN(item.datetime)
-							? item.datetime
-							: item.id || Date.now(), // fallback: use id or now
-				}));
-				runInAction(() => {
-					store.items = items;
-					minisearch.addAll(store.items);
-				});
-
-				cleanupOrphanedManagedImageFiles(items);
-			} else {
-				cleanupOrphanedManagedImageFiles([]);
-			}
-		} else {
-			cleanupOrphanedManagedImageFiles([]);
-		}
-	};
-
-	const persist = async () => {
-		if (store.saveHistory) {
-			// Ensure all items have datetime before persisting
-			const itemsToPersist = store.items.map((item: PasteItem) => ({
-				...item,
-				datetime:
-					typeof item.datetime === "number" && !Number.isNaN(item.datetime)
-						? item.datetime
-						: item.id || Date.now(),
-			}));
-			try {
-				await solNative.securelyStore(
-					"@sol.clipboard_history_v2",
-					JSON.stringify(itemsToPersist),
-				);
-			} catch (e) {
-				console.warn("Could not persist data", e);
-			}
-		}
-
+	const persistHistory = async (history: string) => {
+		if (history === lastRequestedHistory) return;
+		lastRequestedHistory = history;
 		try {
-			writePersistedStore("clipboard", {
-				saveHistory: store.saveHistory,
-			});
+			await solNative.securelyStore(HISTORY_KEY, history);
+			historyWriteFailed = false;
 		} catch {
-			console.warn("Could not persist clipboard store config");
+			if (lastRequestedHistory === history) lastRequestedHistory = undefined;
+			if (!disposed && !historyWriteFailed)
+				solNative.showToast("Could not save clipboard history", "error");
+			historyWriteFailed = true;
 		}
 	};
 
-	hydrate().then(() => {
-		if (!disposed) stopPersisting = autorun(persist);
-	});
+	void store.loadHistory();
 
 	return store;
 };

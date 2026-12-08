@@ -7,6 +7,7 @@ private let keychain = Keychain(service: "Sol")
 @objc(SolNative)
 class SolNative: RCTEventEmitter {
   let appDelegate = NSApp.delegate as? AppDelegate
+  private(set) var isObservingEvents = false
 
   override init() {
     super.init()
@@ -27,11 +28,11 @@ class SolNative: RCTEventEmitter {
   }
 
   @objc override func startObserving() {
-    SolEmitter.sharedInstance.hasListeners = true
+    isObservingEvents = true
   }
 
   @objc override func stopObserving() {
-    SolEmitter.sharedInstance.hasListeners = false
+    isObservingEvents = false
   }
 
   @objc override static func requiresMainQueueSetup() -> Bool {
@@ -353,19 +354,26 @@ class SolNative: RCTEventEmitter {
     _ key: NSString,
     payload: NSString,
     resolver: RCTPromiseResolveBlock,
-    rejecter _: RCTPromiseRejectBlock
+    rejecter reject: RCTPromiseRejectBlock
   ) {
-    keychain[key as String] = payload as String
-    resolver(true)
+    do {
+      try keychain.set(payload as String, key: key as String)
+      resolver(true)
+    } catch {
+      reject("keychain_write_failed", "Could not save clipboard history", error)
+    }
   }
 
   @objc func securelyRetrieve(
     _ key: NSString,
     resolver resolve: RCTPromiseResolveBlock,
-    rejecter _: RCTPromiseRejectBlock
+    rejecter reject: RCTPromiseRejectBlock
   ) {
-    let value = keychain[key as String]
-    return resolve(value)
+    do {
+      resolve(try keychain.get(key as String))
+    } catch {
+      reject("keychain_read_failed", "Could not load clipboard history", error)
+    }
   }
 
   @objc func showToast(_ text: String, variant: String, timeout: NSNumber) {

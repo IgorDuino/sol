@@ -107,6 +107,10 @@ Click a history item to preview it; double-click or press Enter from search to p
 Text previews support native selection and ⌘C. Copy and Paste use the selection,
 or the whole text when nothing is selected. Copy keeps the window open.
 
+Click ☆ next to an item to keep it across restarts, even with **Save clipboard
+history** off. Starred items are kept when history is cleared or reaches its
+limit. Use **Starred** to search only those items. Unstar an item to delete it.
+
 Choose **Edit Copy** (⌘E) to make temporary changes. **Reset** restores the original.
 Drafts survive switching items while the clipboard screen is open and disappear
 when it closes. Original history entries stay unchanged; copying or pasting a

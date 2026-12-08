@@ -7,6 +7,10 @@ const focusEvents = [];
 const persistedClipboard = [];
 const pendingClipboardReads = [];
 let clipboardError = null;
+let readClipboardHistory = async () => null;
+let clipboardWriteError = null;
+const managedFiles = new Set();
+const managedPath = "/Users/fixture/.config/sol/images_pasteboard";
 
 // Exercise the real UI store and MobX computeds without native permissions,
 // reading user configuration, opening applications, or running startup work.
@@ -29,10 +33,19 @@ mock.module("react-native-restart-newarch", () => ({ default: {} }));
 mock.module("lib/SolNative", () => ({
 	solNative: {
 		userName: () => "fixture",
-		exists: (path) => !path.endsWith("/images_pasteboard"),
-		ls: () => [],
-		securelyRetrieve: async () => null,
-		securelyStore: async (key, value) => persistedClipboard.push([key, value]),
+		exists: (path) =>
+			!path.startsWith(managedPath) ||
+			path === managedPath ||
+			managedFiles.has(path),
+		ls: () =>
+			[...managedFiles].map((path) => path.slice(managedPath.length + 1)),
+		cp: (_, destination) => managedFiles.add(destination),
+		del: (path) => managedFiles.delete(path),
+		securelyRetrieve: () => readClipboardHistory(),
+		securelyStore: async (key, value) => {
+			if (clipboardWriteError) throw clipboardWriteError;
+			persistedClipboard.push([key, value]);
+		},
 		turnOffVerticalArrowsListeners: () => focusEvents.push("arrows off"),
 		turnOffEnterListener: () => focusEvents.push("enter off"),
 		turnOnVerticalArrowsListeners: () => focusEvents.push("arrows on"),
@@ -56,7 +69,7 @@ mock.module("./persisted-config", () => ({
 	writePersistedUIState() {},
 	readPersistedStore: () =>
 		new Promise((resolve) => pendingClipboardReads.push(resolve)),
-	writePersistedStore() {},
+	writePersistedStore: () => true,
 }));
 mock.module("widgets/settings/general", () => ({
 	isValidCustomSearchEngineUrl: () => true,
@@ -71,6 +84,9 @@ afterEach(() => {
 	for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 	copyEvents.length = 0;
 	clipboardError = null;
+	readClipboardHistory = async () => null;
+	clipboardWriteError = null;
+	managedFiles.clear();
 	focusEvents.length = 0;
 	persistedClipboard.length = 0;
 	pendingClipboardReads.length = 0;
@@ -513,6 +529,151 @@ test("clipboard file actions keep their native image and file behavior", () => {
 		["paste", "/fixture/report.pdf"],
 		["paste image", "/fixture/photo.PNG"],
 	]);
+});
+
+test("clipboard hydration preserves copies made during a slow Keychain read", async () => {
+	let resolveHistory;
+	readClipboardHistory = () =>
+		new Promise((resolve) => {
+			resolveHistory = resolve;
+		});
+	const { clipboard, ui } = clipboardFixture([]);
+	pendingClipboardReads.at(-1)({ saveHistory: true });
+	await flush();
+	assert.equal(clipboard.historyStatus, "loading");
+	clipboard.onTextCopied({ text: "Fresh copy", bundle: null });
+	clipboard.onTextCopied({ text: "Starred phrase", bundle: null });
+	const live = clipboard.currentItem;
+	clipboard.selectItem(live.id);
+	resolveHistory(
+		JSON.stringify([
+			{ id: 1, text: "Starred phrase", starred: true },
+			{ id: live.id, text: "Older copy", datetime: 2 },
+		]),
+	);
+	await flush();
+	assert.equal(clipboard.historyStatus, "ready");
+	assert.equal(clipboard.currentItem.id, live.id);
+	assert.equal(clipboard.currentItem.starred, true);
+	assert.equal(new Set(clipboard.items.map(({ id }) => id)).size, 3);
+	assert.deepEqual(
+		clipboard.items.map(({ text }) => text),
+		["Starred phrase", "Fresh copy", "Older copy"],
+	);
+	ui.setQuery("copy");
+	assert.deepEqual(
+		new Set(clipboard.clipboardItems.map(({ text }) => text)),
+		new Set(["Fresh copy", "Older copy"]),
+	);
+});
+
+test("failed clipboard reads leave stored history and attachments available for retry", async () => {
+	const image = `${managedPath}/starred.png`;
+	const orphan = `${managedPath}/old.png`;
+	managedFiles.add(image);
+	managedFiles.add(orphan);
+	readClipboardHistory = async () => {
+		throw new Error("Keychain unavailable");
+	};
+	const { clipboard } = clipboardFixture(["Fresh copy"]);
+	pendingClipboardReads.at(-1)({ saveHistory: true });
+	await flush();
+	assert.equal(clipboard.historyStatus, "failed");
+	assert.deepEqual([...managedFiles], [image, orphan]);
+	assert.equal(persistedClipboard.length, 0);
+	assert.equal(clipboard.currentItem.text, "Fresh copy");
+	readClipboardHistory = async () => '{"broken": true}';
+	let retry = clipboard.loadHistory();
+	pendingClipboardReads.at(-1)({ saveHistory: true });
+	await retry;
+	assert.equal(clipboard.historyStatus, "failed");
+	assert.equal(persistedClipboard.length, 0);
+	readClipboardHistory = async () =>
+		JSON.stringify([{ id: 1, text: "starred.png", url: image, starred: true }]);
+	retry = clipboard.loadHistory();
+	pendingClipboardReads.at(-1)({ saveHistory: true });
+	await retry;
+	assert.equal(clipboard.historyStatus, "ready");
+	assert.deepEqual([...managedFiles], [image]);
+	assert.equal(clipboard.items.length, 2);
+});
+
+test("starred entries survive the history limit and clearing, with search limited to stars on request", async () => {
+	const olderItems = Array.from({ length: 1000 }, (_, index) => ({
+		id: index + 10,
+		text: `Note ${index}`,
+	}));
+	readClipboardHistory = async () =>
+		JSON.stringify([
+			...olderItems,
+			{ id: 1, text: "Note to keep", starred: true },
+		]);
+	const { clipboard, ui } = clipboardFixture([]);
+	pendingClipboardReads.at(-1)({ saveHistory: true });
+	await flush();
+	clipboard.onTextCopied({ text: "Newest note", bundle: null });
+	assert.equal(clipboard.items.length, 1001);
+	assert.equal(clipboard.items.at(-1).id, 1);
+	assert.ok(!clipboard.items.some(({ id }) => id === olderItems.at(-1).id));
+	clipboard.toggleStarredOnly();
+	ui.setQuery("note");
+	assert.deepEqual(
+		clipboard.clipboardItems.map(({ id }) => id),
+		[1],
+	);
+	clipboard.deleteCurrent();
+	clipboard.deleteAllItems();
+	assert.deepEqual(
+		clipboard.items.map(({ id }) => id),
+		[1],
+	);
+	clipboard.toggleStar(1);
+	clipboard.deleteAllItems();
+	assert.equal(clipboard.items.length, 0);
+});
+
+test("a starred file is saved across restarts with history disabled", async () => {
+	const { clipboard } = clipboardFixture(["Unstarred text"]);
+	pendingClipboardReads.at(-1)({ saveHistory: true });
+	await flush();
+	clipboard.onFileCopied({
+		text: "report.pdf",
+		url: "/temporary/report.pdf",
+		bundle: null,
+	});
+	const fileId = clipboard.currentItem.id;
+	clipboard.toggleStar(fileId);
+	clipboard.setSaveHistory(false);
+	const saved = persistedClipboard.at(-1)[1];
+	const [entry] = JSON.parse(saved);
+	assert.equal(JSON.parse(saved).length, 1);
+	assert.equal(entry.id, fileId);
+	assert.equal(entry.starred, true);
+	assert.ok(managedFiles.has(entry.url));
+	clipboard.cleanUp();
+	readClipboardHistory = async () => saved;
+	const { clipboard: restored } = clipboardFixture([]);
+	pendingClipboardReads.at(-1)({ saveHistory: false });
+	await flush();
+	assert.equal(restored.currentItem.id, fileId);
+	assert.equal(restored.currentItem.starred, true);
+	assert.ok(managedFiles.has(restored.currentItem.url));
+	restored.toggleStar(fileId);
+	assert.deepEqual(JSON.parse(persistedClipboard.at(-1)[1]), []);
+});
+
+test("a failed clipboard write is retried when history opens again", async () => {
+	const { clipboard } = clipboardFixture();
+	pendingClipboardReads.at(-1)({ saveHistory: false });
+	await flush();
+	clipboardWriteError = new Error("Keychain unavailable");
+	clipboard.toggleStar(clipboard.currentItem.id);
+	await flush();
+	assert.equal(persistedClipboard.length, 0);
+	assert.ok(clipboard.currentItem.starred);
+	clipboardWriteError = null;
+	await clipboard.loadHistory();
+	assert.equal(JSON.parse(persistedClipboard.at(-1)[1])[0].starred, true);
 });
 
 test("observed clipboard data changes reference when entries arrive without resetting the selected preview", () => {

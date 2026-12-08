@@ -33,80 +33,111 @@ function isImageUrl(url: string | null | undefined) {
 	return /\.(png|jpe?g|tiff?)$/i.test(url);
 }
 
+const LIST_WIDTH = 256;
+const ROW_HEIGHT = 36;
+const getRowHeight = () => ROW_HEIGHT;
+const getItemKey = (item: PasteItem) => String(item.id);
+
 function toFileUri(path: string) {
-	return encodeURI(`file://${path}`);
+	return `file://${path.split("/").map(encodeURIComponent).join("/")}`;
+}
+
+function appPath(bundle: string | null | undefined) {
+	if (!bundle?.startsWith("file://")) return bundle;
+	const path = bundle.slice(7);
+	try {
+		return decodeURIComponent(path);
+	} catch {
+		return path;
+	}
 }
 
 const RenderItem = observer(
 	({ item, index }: { item: PasteItem; index: number }) => {
-		const store = useStore();
-		const selectedIndex = store.clipboard.selectedIndex;
-		const isActive = index === selectedIndex;
+		const { clipboard, ui } = useStore();
+		const isActive = index === clipboard.selectedIndex;
+		const label = item.text.trimStart().slice(0, 256);
+		const bundle = appPath(item.bundle);
 		return (
 			<View
-				onDoubleClick={() => {
-					store.clipboard.selectItem(item.id);
-					store.clipboard.pasteCurrent();
-				}}
+				style={STYLES.row}
+				className={clsx("flex-row items-center rounded", {
+					"bg-accent": isActive,
+				})}
 			>
+				<View
+					className="flex-1 min-w-0"
+					onDoubleClick={() => {
+						clipboard.selectItem(item.id);
+						clipboard.pasteCurrent();
+					}}
+				>
+					<TouchableOpacity
+						accessibilityRole="button"
+						accessibilityLabel={label}
+						accessibilityState={{ selected: isActive }}
+						onPress={() => {
+							clipboard.selectItem(item.id);
+							clipboard.focusSearch();
+						}}
+						className="h-9 flex-row items-center gap-2 pl-2 overflow-hidden"
+					>
+						{bundle && item.source !== "sol" && !isImageUrl(item.url) ? (
+							<FileIcon url={bundle} className="h-5 w-5" />
+						) : (
+							<Image
+								source={
+									item.source === "sol"
+										? ui.isDarkMode
+											? Assets.logoMinimal
+											: Assets.logoMinimalWhite
+										: Assets.DocumentIcon
+								}
+								className="h-5 w-5"
+								resizeMode="contain"
+							/>
+						)}
+						<Text
+							className={clsx("text-xs text flex-1 min-w-0", {
+								"text-white": isActive,
+							})}
+							numberOfLines={1}
+						>
+							{label}
+						</Text>
+						{clipboard.drafts.has(item.id) && (
+							<Text
+								className={clsx(
+									"text-[11px]",
+									isActive ? "text-white/70" : "darker-text",
+								)}
+							>
+								Draft
+							</Text>
+						)}
+					</TouchableOpacity>
+				</View>
 				<TouchableOpacity
 					accessibilityRole="button"
-					accessibilityLabel={item.text}
-					accessibilityState={{ selected: isActive }}
-					onPress={() => {
-						store.clipboard.selectItem(item.id);
-						store.clipboard.focusSearch();
-					}}
-					className={clsx("items-center flex-row rounded gap-2 p-2", {
-						"bg-accent": isActive,
-						"opacity-80": !isActive,
-					})}
+					accessibilityLabel={
+						item.starred ? `Unstar ${label}` : `Star ${label}`
+					}
+					accessibilityState={{ selected: !!item.starred }}
+					className="w-8 h-9 items-center justify-center"
+					onPress={() => clipboard.toggleStar(item.id)}
 				>
-					{item.source === "sol" ? (
-						<Image
-							source={
-								store.ui.isDarkMode
-									? Assets.logoMinimal
-									: Assets.logoMinimalWhite
-							}
-							className="h-6 w-6"
-							resizeMode="contain"
-						/>
-					) : isImageUrl(item.url) ? (
-						<Image
-							source={{ uri: toFileUri(item.url as string) }}
-							className="h-6 w-6 rounded"
-							resizeMode="cover"
-						/>
-					) : (
-						<FileIcon
-							url={decodeURIComponent(
-								item.bundle?.replace("file://", "") ??
-									item.url?.replace("file://", "") ??
-									"",
-							)}
-							className="h-6 w-6"
-						/>
-					)}
-
 					<Text
-						className={clsx("text-xs text flex-1", {
-							"text-white": isActive,
-						})}
-						numberOfLines={1}
+						className={clsx(
+							"text-base",
+							item.starred
+								? "text-amber-400"
+								: isActive
+									? "text-white"
+									: "darker-text",
+						)}
 					>
-						{item.text.trim()}
+						{item.starred ? "★" : "☆"}
 					</Text>
-					{store.clipboard.drafts.has(item.id) && (
-						<Text
-							className={clsx(
-								"text-[11px]",
-								isActive ? "text-white/70" : "darker-text",
-							)}
-						>
-							Draft
-						</Text>
-					)}
 				</TouchableOpacity>
 			</View>
 		);
@@ -175,43 +206,91 @@ export const ClipboardWidget: FC<Props> = observer(() => {
 	const store = useStore();
 	const { clipboard } = store;
 	const data = clipboard.clipboardItems;
-	const selectedIndex = clipboard.selectedIndex;
+	const { starredOnly, historyStatus, navigationRequest } = clipboard;
+	const query = store.ui.query;
 	const item = clipboard.currentItem;
 	const listRef = useRef<LegendListRef | null>(null);
 
-	useEffect(() => () => clipboard.endSession(), [clipboard]);
 	useEffect(() => {
-		if (data.length > 0)
-			listRef.current?.scrollToIndex({ index: selectedIndex, viewOffset: 80 });
-	}, [selectedIndex, data.length]);
+		void clipboard.loadHistory();
+		return () => clipboard.endSession();
+	}, [clipboard]);
+	// biome-ignore lint/correctness/useExhaustiveDependencies: Scroll to the top when the query or filter changes.
+	useEffect(() => {
+		void listRef.current?.scrollToOffset({ offset: 0, animated: false });
+	}, [query, starredOnly]);
+	useEffect(() => {
+		if (navigationRequest > 0 && clipboard.currentItem)
+			void listRef.current?.scrollIndexIntoView({
+				index: clipboard.selectedIndex,
+				animated: false,
+			});
+	}, [clipboard, navigationRequest]);
 
 	const suffix = clipboard.hasSelection ? " Selection" : "";
 	const canCopy = (clipboard.actionText?.length ?? 0) > 0;
 
 	return (
 		<View className="flex-1">
-			<View className="flex-row px-3">
+			<View className="flex-row items-center px-3 gap-2">
 				<MainInput placeholder="Search Pasteboard..." showBackButton />
+				{historyStatus === "failed" && (
+					<TouchableOpacity
+						accessibilityRole="button"
+						className="px-2 py-1"
+						onPress={clipboard.loadHistory}
+					>
+						<Text className="text-xs text">Retry History</Text>
+					</TouchableOpacity>
+				)}
+				<TouchableOpacity
+					accessibilityRole="button"
+					accessibilityLabel="Show only starred clipboard items"
+					accessibilityState={{ selected: starredOnly }}
+					className={clsx("flex-row items-center gap-1 px-2 py-1 rounded", {
+						"bg-accent": starredOnly,
+					})}
+					onPress={clipboard.toggleStarredOnly}
+				>
+					<Text
+						className={clsx("text-xs", starredOnly ? "text-white" : "text")}
+					>
+						{starredOnly ? "★ Starred" : "☆ Starred"}
+					</Text>
+				</TouchableOpacity>
 			</View>
 			<LoadingBar />
 			<View className="flex-1 flex-row">
-				<View className="w-64 h-full">
+				<View style={STYLES.listPane}>
 					<LegendList
 						data={data}
-						keyExtractor={(entry) => String(entry.id)}
+						keyExtractor={getItemKey}
+						getFixedItemSize={getRowHeight}
+						drawDistance={640}
+						showsHorizontalScrollIndicator={false}
 						style={{ flex: 1 }}
 						contentContainerStyle={STYLES.contentContainer}
 						ref={listRef}
 						recycleItems
 						ListEmptyComponent={
 							<View className="flex-1 justify-center items-center">
-								<Text className="darker-text">[ ]</Text>
+								<Text className="text-xs darker-text text-center px-2">
+									{historyStatus === "loading"
+										? "Loading clipboard history…"
+										: historyStatus === "failed"
+											? "Could not load clipboard history"
+											: query.trim()
+												? "No matching items"
+												: starredOnly
+													? "No starred items yet"
+													: "No clipboard items yet"}
+								</Text>
 							</View>
 						}
 						renderItem={RenderItem}
 					/>
 				</View>
-				<View className="flex-1 px-3 py-2">
+				<View className="flex-1 min-w-0 px-3 py-2">
 					{item &&
 						(!item.url ? (
 							<TextPreview key={item.id} item={item} />
@@ -231,7 +310,7 @@ export const ClipboardWidget: FC<Props> = observer(() => {
 								) : (
 									<View className="flex-1 w-full items-center justify-center">
 										<FileIcon
-											url={`file://${item.url}`}
+											url={item.url}
 											className="h-20 w-20"
 										/>
 										<Text className="font-mono">{item.text}</Text>
@@ -249,7 +328,7 @@ export const ClipboardWidget: FC<Props> = observer(() => {
 					>
 						Temporary copy
 					</Text>
-				) : !clipboard.previewFocused && item ? (
+				) : !clipboard.previewFocused && item && !item.starred ? (
 					<TouchableOpacity
 						accessibilityRole="button"
 						onPress={clipboard.deleteCurrent}
@@ -317,5 +396,7 @@ export const ClipboardWidget: FC<Props> = observer(() => {
 });
 
 const STYLES = StyleSheet.create({
+	listPane: { width: LIST_WIDTH, overflow: "hidden" },
+	row: { width: LIST_WIDTH - 24, height: ROW_HEIGHT },
 	contentContainer: { flexGrow: 1, paddingVertical: 6, paddingLeft: 8 },
 });

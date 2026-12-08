@@ -2,19 +2,17 @@ import Foundation
 
 class SolEmitter {
 
-  var hasListeners = false
-
   public static var sharedInstance = SolEmitter()
 
-  private static var emitter: SolNative!
+  private weak var emitter: SolNative?
 
   func registerEmitter(emitter: SolNative) {
-    SolEmitter.emitter = emitter
+    self.emitter = emitter
   }
 
   func dispatch(name: String, body: Any?) {
-    if hasListeners {
-      SolEmitter.emitter.sendEvent(withName: name, body: body)
+    if let emitter, emitter.isObservingEvents {
+      emitter.sendEvent(withName: name, body: body)
     }
   }
 
